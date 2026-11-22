@@ -90,19 +90,56 @@ def _format_replacement(rec: list) -> str:
     return line
 
 
-async def notify_replacements(bot: Bot, replacements: list) -> None:
-    """Рассылает уведомление о новых заменах пользователям, у которых оно включено."""
+async def notify_replacements(bot: Bot, replacements: list) -> int:
+    """
+    Рассылает уведомление о новых заменах пользователям, у которых оно включено.
+
+    Вместе с сообщением прикладывается свежая reply-клавиатура с кнопкой
+    «Отметить пропуски» (URL с расписанием строится персонально для каждого
+    пользователя) — так кнопка обновляется без повторного /start: Telegram
+    не позволяет менять reply-клавиатуру «молча», только новым сообщением.
+
+    Ошибка отправки одному пользователю не прерывает рассылку остальным.
+
+    Возвращает число пользователей, которым уведомление доставлено.
+    """
     from database.db import get_user_ids_with_notifications
-    from bot.handlers import safe_send_message
+    from bot.handlers import safe_send_message, get_dynamic_webapp_url, build_main_keyboard
 
     lines = [_format_replacement(r) for r in replacements]
-    text = "🔄 <b>Новые замены в расписании</b>\n\n" + "\n".join(lines)
+    text = (
+        "🔄 <b>Новые замены в расписании</b>\n\n"
+        + "\n".join(lines)
+        + "\n\n<i>Кнопка «Отметить пропуски» под полем ввода обновлена — "
+        "в ней уже загружено свежее расписание.</i>"
+    )
 
     user_ids = await get_user_ids_with_notifications()
     logging.info("Уведомление о новых заменах для %d пользователей…", len(user_ids))
+    sent = 0
     for user_id in user_ids:
-        await safe_send_message(bot, user_id, text, parse_mode="HTML")
+        try:
+            # Персональный URL с историей пропусков пользователя:
+            # вместе с уведомлением обновляем и его WebApp-кнопку.
+            target_url = await get_dynamic_webapp_url(user_id)
+            if await safe_send_message(
+                bot,
+                user_id,
+                text,
+                parse_mode="HTML",
+                reply_markup=build_main_keyboard(target_url),
+            ):
+                sent += 1
+        except Exception:
+            # Сбой у одного пользователя (сеть, построение URL) не должен
+            # отменять уведомление для остальных.
+            logging.exception(
+                "Не удалось отправить уведомление о заменах пользователю %s",
+                user_id,
+            )
+            continue
         await asyncio.sleep(0.05)  # ≈20 запросов/сек во избежание лимитов
+    return sent
 
 
 async def schedule_refresh_loop(bot: Bot):
@@ -142,9 +179,27 @@ async def schedule_refresh_loop(bot: Bot):
         if schedule is not None:
             try:
                 fresh = new_replacements(schedule, old_fingerprint)
-                await set_state(REPLACEMENTS_STATE_KEY, replacements_fingerprint(schedule))
                 if fresh:
-                    await notify_replacements(bot, fresh)
+                    sent = await notify_replacements(bot, fresh)
+                    if sent > 0:
+                        # Запоминаем замену как «показанную» только после
+                        # успешной доставки — иначе уведомление потеряется
+                        # навсегда при первом же сбое отправки.
+                        await set_state(
+                            REPLACEMENTS_STATE_KEY, replacements_fingerprint(schedule)
+                        )
+                    else:
+                        # Никому не доставили (сбой сети и т.п.) — оставляем
+                        # старый отпечаток, чтобы повторить попытку в
+                        # следующем цикле.
+                        logging.warning(
+                            "Уведомление о новых заменах не доставлено никому — "
+                            "повторю попытку в следующем цикле"
+                        )
+                else:
+                    await set_state(
+                        REPLACEMENTS_STATE_KEY, replacements_fingerprint(schedule)
+                    )
             except Exception:
                 logging.exception("Ошибка уведомления о новых заменах")
 

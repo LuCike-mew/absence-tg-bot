@@ -64,7 +64,9 @@ async def get_dynamic_webapp_url(user_id: int) -> str:
     return f"{WEB_APP_URL}?v=13&week={encoded_week}&h={encoded_history}&ms={encoded_month_start}"
 
 
-async def safe_send_message(bot, chat_id: int, text: str, parse_mode: str | None = None) -> bool:
+async def safe_send_message(
+    bot, chat_id: int, text: str, parse_mode: str | None = None, reply_markup=None
+) -> bool:
     """
     Отправляет сообщение пользователю, не падая при «мёртвых» юзерах.
 
@@ -72,10 +74,15 @@ async def safe_send_message(bot, chat_id: int, text: str, parse_mode: str | None
     (Telegram отвечает 403 Forbidden) — удаляем его из базы, чтобы не
     тратить на него запросы в будущих рассылках.
 
+    reply_markup (необязательно) прикладывается к сообщению — так вместе
+    с уведомлением можно молча обновить reply-клавиатуру пользователя.
+
     Возвращает True, если сообщение отправлено.
     """
     try:
-        await bot.send_message(chat_id, text, parse_mode=parse_mode)
+        await bot.send_message(
+            chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup
+        )
         return True
     except TelegramForbiddenError:
         logging.info(
@@ -110,6 +117,23 @@ async def safe_set_menu_button(bot, chat_id: int, target_url: str) -> bool:
         return False
 
 
+def build_main_keyboard(target_url: str) -> ReplyKeyboardMarkup:
+    """
+    Главная reply-клавиатура с WebApp-кнопкой «Отметить пропуски».
+
+    reply-клавиатуру нельзя обновить «молча» через API — она меняется
+    только вместе с новым сообщением. Поэтому /start, подтверждение
+    сохранения и уведомления о заменах прикладывают эту клавиатуру
+    к сообщению, обновляя кнопку у пользователя.
+    """
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Отметить пропуски", web_app=WebAppInfo(url=target_url))]
+        ],
+        resize_keyboard=True,
+    )
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message):
     """Настраивает кнопку вызова Web App в меню и клавиатуре."""
@@ -119,12 +143,7 @@ async def cmd_start(message: Message):
     # Регистрируем пользователя для будущих рассылок
     await register_user(user_id)
 
-    keyboard = ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="Отметить пропуски", web_app=WebAppInfo(url=target_url))]
-        ],
-        resize_keyboard=True
-    )
+    keyboard = build_main_keyboard(target_url)
 
     await message.bot.set_chat_menu_button(
         chat_id=message.chat.id,
@@ -408,10 +427,5 @@ async def process_web_app_data(message: Message):
     await message.answer(
         response_text,
         parse_mode="HTML",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=[
-                [KeyboardButton(text="Отметить пропуски", web_app=WebAppInfo(url=new_url))]
-            ],
-            resize_keyboard=True
-        )
+        reply_markup=build_main_keyboard(new_url)
     )

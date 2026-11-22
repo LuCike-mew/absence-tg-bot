@@ -3,6 +3,7 @@ import time
 import glob
 import logging
 import asyncio
+import sqlite3
 import aiosqlite
 from datetime import datetime, date, timedelta
 from config import DB_PATH
@@ -375,7 +376,13 @@ async def backup_database() -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     dest = os.path.join(BACKUP_DIR, f"bot_data_{timestamp}.db")
     async with aiosqlite.connect(DB_PATH) as source:
-        await source.backup(dest)
+        # aiosqlite.Connection.backup принимает целевое СОЕДИНЕНИЕ,
+        # а не путь к файлу, — поэтому открываем копию как sqlite3.
+        target = sqlite3.connect(dest)
+        try:
+            await source.backup(target)
+        finally:
+            target.close()
     _rotate_backups()
     logging.info("Создана резервная копия БД: %s", dest)
     return dest
