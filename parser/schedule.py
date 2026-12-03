@@ -18,7 +18,7 @@ import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import xlrd
@@ -127,6 +127,45 @@ async def close_http_client() -> None:
         _http_client = None
 
 
+# ── обход анти-бот защиты Beget (cookie bpc) ─────────────────────────────────
+#
+# Сайт колледжа находится за защитой хостинга Beget: на любой запрос без
+# специальной cookie сервер отвечает HTTP 200, но вместо запрошенного файла
+# (страницы расписания, .xls, PDF замен) отдаёт крошечную HTML-заглушку:
+#
+#   <html><body><script>document.cookie="bpc=<hex>;Domain=rgkript.ru;Path=/";
+#   document.location.href="…";</script></body></html>
+#
+# Браузер выполняет JS, ставит cookie и перезагружает страницу. httpx JS не
+# исполняет, поэтому «руками» извлекаем значение cookie из заглушки, ставим
+# её в общий клиент (она персистентна до конца процесса) и повторяем запрос.
+
+#: Признак заглушки: JS-установка cookie bpc в теле ответа.
+#: Формат: document.cookie="bpc=<hex>;Domain=rgkript.ru;Path=/" — hex
+#: не отделён кавычкой, поэтому regex не требует символа после него.
+_BPC_CHALLENGE_RE = re.compile(rb'document\.cookie\s*=\s*"bpc=([0-9a-f]+)')
+#: Сколько раз на один запрос решаем заглушку и повторяем (норма — 1,
+#: вторая попытка — страховка, если cookie протухла и пришла новая).
+_BPC_CHALLENGE_RETRIES = 2
+#: Заглушка всегда крошечная (~188 байт). Настоящие страницы и файлы больше,
+#: поэтому всё, что длиннее, заранее считаем нормальным ответом.
+_CHALLENGE_MAX_LEN = 2048
+
+
+def _extract_bpc_cookie(content: bytes) -> str | None:
+    """Извлекает значение cookie bpc из HTML-заглушки защиты, иначе None."""
+    if len(content) > _CHALLENGE_MAX_LEN:
+        return None
+    m = _BPC_CHALLENGE_RE.search(content)
+    return m.group(1).decode("ascii") if m else None
+
+
+def _set_bpc_cookie(client: httpx.AsyncClient, value: str, url: str) -> None:
+    """Ставит cookie bpc в общий HTTP-клиент для домена запрошенного URL."""
+    host = urlparse(url).hostname or "rgkript.ru"
+    client.cookies.set("bpc", value, domain=host)
+
+
 async def _fetch(
     url: str,
     *,
@@ -139,21 +178,43 @@ async def _fetch(
 
     При quiet=True ошибки (в т.ч. 404) не логируются — удобно для «прощупывания»
     возможных URL (например, PDF замен по датам), где 404 — норма.
+
+    Попутно обходит анти-бот защиту Beget (см. комментарий к
+    _BPC_CHALLENGE_RE): вместо файла приходит HTML-заглушка с JS — извлекаем
+    cookie bpc, ставим её в общий клиент и повторяем запрос.
     """
     client = await _get_http_client()
     last_exc: Exception | None = None
-    for attempt in range(max_retries + 1):
+    attempt = 0
+    challenge_solved = 0
+    while True:
         try:
             resp = await client.get(url, timeout=timeout)
             resp.raise_for_status()
-            return resp.content
         except httpx.HTTPError as exc:
             last_exc = exc
-            if attempt < max_retries and not quiet:
+            if attempt >= max_retries:
+                break
+            attempt += 1
+            if not quiet:
                 logging.warning(
                     "Повторная попытка %d/%d для %s: %s",
-                    attempt + 1, max_retries, url, exc,
+                    attempt, max_retries, url, exc,
                 )
+            continue
+
+        bpc = _extract_bpc_cookie(resp.content)
+        if bpc is not None and challenge_solved < _BPC_CHALLENGE_RETRIES:
+            challenge_solved += 1
+            _set_bpc_cookie(client, bpc, url)
+            logging.info(
+                "Обход анти-бот защиты сайта (bpc cookie, попытка %d) для %s",
+                challenge_solved, url,
+            )
+            continue
+
+        return resp.content
+
     if not quiet:
         logging.error("Не удалось загрузить %s после %d попыток: %s", url, max_retries + 1, last_exc)
     return None

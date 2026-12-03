@@ -42,7 +42,7 @@ GROUP_NAME = "ВЕБ-42" #Впишите название своей групп�
 COLLEGE_URL = "https://rgkript.ru/"
 
 # Резервная ссылка на случай, если на главной странице нет файлов расписания
-DIRECT_SCHEDULE_URL = "https://rgkript.ru/wp-content/uploads//2026/06/29.06.2026-dlya-sajta_crd.xls"
+DIRECT_SCHEDULE_URL = "https://rgkript.ru/wp-content/uploads//2026/11/01.12.2026-dlya-sajta_crd.xls"
 
 DB_PATH = os.path.join(BASE_DIR, "database", "bot_data.db")
 

@@ -19,7 +19,37 @@ except Exception:
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
-ICON_PATH = "icon.ico"
+# Абсолютный путь к папке бота: при автозапуске из реестра Run рабочий
+# каталог процесса — НЕ папка бота (обычно %USERPROFILE%), поэтому все пути
+# должны строиться от exe/скрипта, а не от CWD.
+if getattr(sys, "frozen", False):
+    _BASE_DIR = os.path.dirname(sys.executable)
+else:
+    _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _find_icon_path() -> str:
+    """Ищет icon.ico по абсолютным путям (CWD при автозапуске — чужой).
+
+    Порядок: _internal из sys._MEIPASS (PyInstaller 6 onedir кладёт datas
+    туда) → рядом с exe (старые сборки / ручная копия) → рядом с gui.py (dev).
+    """
+    candidates = []
+    if getattr(sys, "frozen", False):
+        if hasattr(sys, "_MEIPASS"):
+            candidates.append(os.path.join(sys._MEIPASS, "icon.ico"))
+        candidates.append(os.path.join(_BASE_DIR, "icon.ico"))
+    else:
+        candidates.append(os.path.join(_BASE_DIR, "icon.ico"))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return candidates[0]
+
+
+# Иконка ищется по абсолютному пути: при автозапуске относительный "icon.ico"
+# не находился, и окно/трей получали иконку по умолчанию (синий квадрат).
+ICON_PATH = _find_icon_path()
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "BotControlPanel"
 
@@ -194,9 +224,14 @@ class BotControlApp(ctk.CTk):
 
     def toggle_autostart(self):
         is_enabled = self.switch_autostart.get() == 1
-        script_path = os.path.abspath(sys.argv[0])
-        pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        exec_cmd = f'"{pythonw}" "{script_path}"' if os.path.exists(pythonw) else f'"{sys.executable}" "{script_path}"'
+        if getattr(sys, "frozen", False):
+            # Собранный exe: команда автозапуска — сам exe без аргументов
+            # (без флага откроется панель управления, которая сама поднимет бота).
+            exec_cmd = f'"{sys.executable}"'
+        else:
+            script_path = os.path.abspath(sys.argv[0])
+            pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            exec_cmd = f'"{pythonw}" "{script_path}"' if os.path.exists(pythonw) else f'"{sys.executable}" "{script_path}"'
 
         try:
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_SET_VALUE)
@@ -291,8 +326,10 @@ class BotControlApp(ctk.CTk):
                     # В скомпилированном .exe запускаем этот же .exe с флагом --bot
                     cmd = [sys.executable, "--bot"]
                 else:
-                    # В режиме разработка запускаем main.py через Python
-                    cmd = [sys.executable, "-u", "main.py"]
+                    # В режиме разработка запускаем main.py через Python.
+                    # Путь абсолютный: CWD панели (например, при автозапуске)
+                    # может не совпадать с папкой проекта.
+                    cmd = [sys.executable, "-u", os.path.join(_BASE_DIR, "main.py")]
 
                 # Ручной запуск — включаем автоперезапуск и сбрасываем счётчик.
                 if not from_restart:
@@ -308,6 +345,7 @@ class BotControlApp(ctk.CTk):
                     encoding="utf-8",
                     errors="replace",
                     bufsize=1,
+                    cwd=_BASE_DIR,
                     env=self._bot_env(),
                 )
                 self.lbl_status.configure(text="Статус: Работает", text_color="#4caf50")
